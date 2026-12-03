@@ -10,6 +10,7 @@ locals {
     "compute.googleapis.com",
     "storage.googleapis.com",
     "iap.googleapis.com",
+    "iam.googleapis.com",
     "billingbudgets.googleapis.com",
     "cloudresourcemanager.googleapis.com",
     "serviceusage.googleapis.com",
