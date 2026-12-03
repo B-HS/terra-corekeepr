@@ -41,3 +41,22 @@ workflow: A (다중 에이전트), subagent 모델: `ollama-cloud/deepseek-v4.1-
 - 기록: docs/history/2026-12-03-core-keeper-gcp-terraform.md, docs/quality-assurance/core-keeper-gcp-verification.md
 
 - Git: remote `origin` = https://github.com/B-HS/terra-corekeepr.git, `main` push 완료(26ee55e)
+
+## 실환경 검증 + Debian 13·Discord 알림 (2026-12-03)
+
+workflow: A, subagent `ollama-cloud/deepseek-v4.1-flash:1017#max`, 조율 opus. 프로젝트 `core-keeper-3714ef`.
+
+- [x] 첫 배포: iam API 누락 403 → 수정. SPOT+preemptible+max_run_duration 수용 확인. objectAdmin 으로 gcloud storage 동작 확인
+- [x] 크론 백업 exit 127(snap gcloud PATH) → 수정, 재배포 후 backup completed 확인
+- [x] 안전 종료 6초, worlds/0.world.gzip 업로드. 재기동 복원 md5 일치(a42b5747…)
+- [x] 실접속(사용자 HS) → make down → GCS 월드 44KB→547KB, 버전 2개. 커밋 09e057e
+- [x] 플레이어 로그 형식 확보: `[userid:N] player NAME connected islocalplayer=`, `Disconnected from userid:N with reason R`
+- [ ] Debian 13 + Discord 알림 구현 — impl-debian-discord-01 / sub-pen / ses_dc4023daeffeooiEMcIhHI3ilc / main.tf, variables.tf, outputs.tf, terraform.tfvars.example, scripts/*, tests/plan.tftest.hcl, README.md, docs/memory/external-specs.md, Makefile / running
+- [ ] 메인 검증·리뷰
+- [ ] 재배포 실환경 검증(복원·알림 3종·백업)
+- [ ] 커밋·push
+- [x] Debian 13 + Discord 알림 구현(sub-pen PARTIAL → 메인 마무리: 테스트 단언 수정, 문서) — 219595b
+- [x] 실 VM 검증: Debian 13 복원 md5 일치, 준비·입퇴장·종료 알림 수신(사용자 확인)
+- [x] 버그: 종료 후 입퇴장 알림 재전송 → docs/bug/2026-12-03-player-watch-replay.md
+- [x] 자동 종료 12시간 → 8시간(max_run_duration 28800, 실 VM 확인), start.sh/stop.sh 추가 — 892e70f
+- [ ] review-pen 독립 리뷰(미실시)
