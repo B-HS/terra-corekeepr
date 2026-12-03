@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+readonly BUCKET_NAME="${bucket_name}"
+readonly CONTAINER_NAME="${container_name}"
+readonly SAVE_DIR="${save_dir}"
+readonly STOP_TIMEOUT_SECONDS="${stop_timeout_seconds}"
+
+readonly MARKER_FILE="/run/core-keeper/restored"
+readonly BACKUP_LOCK_FILE="/var/lock/core-keeper-backup.lock"
+
+log() {
+  printf '[%s] shutdown: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"
+}
+
+if [[ ! -f "$${MARKER_FILE}" ]]; then
+  log "restore marker is missing; skipping upload to avoid overwriting the remote save"
+  exit 0
+fi
+
+exec 9>"$${BACKUP_LOCK_FILE}"
+if flock -w 5 9; then
+  log "acquired the backup lock"
+else
+  log "backup lock not acquired within 5s; continuing anyway"
+fi
+
+if docker stop -t "$${STOP_TIMEOUT_SECONDS}" "$${CONTAINER_NAME}"; then
+  log "container $${CONTAINER_NAME} stopped"
+else
+  log "container stop failed or container is absent; continuing"
+fi
+
+if [[ "$(docker container inspect -f '{{.State.Running}}' "$${CONTAINER_NAME}" 2>/dev/null || echo false)" == "true" ]]; then
+  log "container $${CONTAINER_NAME} is still running; skipping upload to avoid a torn save"
+  exit 1
+fi
+
+if gcloud storage rsync -r "$${SAVE_DIR}" "gs://$${BUCKET_NAME}/save"; then
+  log "final save upload completed"
+else
+  log "final save upload failed"
+  exit 1
+fi

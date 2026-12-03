@@ -1,0 +1,189 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+readonly CONTAINER_NAME="${container_name}"
+readonly CONTAINER_IMAGE="${container_image}"
+readonly WORLD_NAME="${world_name}"
+readonly WORLD_INDEX="${world_index}"
+readonly MAX_PLAYERS="${max_players}"
+readonly GAME_ID="${game_id}"
+readonly SAVE_DIR="${save_dir}"
+readonly FILES_DIR="${files_dir}"
+readonly STOP_TIMEOUT_SECONDS="${stop_timeout_seconds}"
+
+readonly MARKER_DIR="/run/core-keeper"
+readonly MARKER_FILE="$${MARKER_DIR}/restored"
+readonly BACKUP_SCRIPT="/usr/local/bin/core-keeper-backup.sh"
+readonly BACKUP_LOG_FILE="/var/log/core-keeper-backup.log"
+readonly GAME_ID_FILE="$${FILES_DIR}/GameID.txt"
+readonly GAME_ID_UPLOAD_TIMEOUT_SECONDS=1800
+readonly GAME_ID_POLL_INTERVAL_SECONDS=10
+
+export DEBIAN_FRONTEND=noninteractive
+
+log() {
+  printf '[%s] startup: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"
+}
+
+install_docker() {
+  if dpkg -s docker.io >/dev/null 2>&1; then
+    log "docker.io is already installed"
+  else
+    log "installing docker.io"
+    apt-get update
+    apt-get install -y docker.io
+  fi
+
+  systemctl enable --now docker
+
+  local attempt=0
+  while [[ "$${attempt}" -lt 30 ]]; do
+    attempt=$((attempt + 1))
+    if docker info >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+  done
+
+  log "ERROR: docker daemon did not become ready"
+  return 1
+}
+
+log "bootstrapping ${container_name} on gs://${bucket_name}"
+rm -f "$${MARKER_FILE}"
+
+install_docker
+log "docker is ready"
+
+if docker container inspect "$${CONTAINER_NAME}" >/dev/null 2>&1; then
+  log "stopping and removing existing container $${CONTAINER_NAME} before restore"
+  docker stop -t "$${STOP_TIMEOUT_SECONDS}" "$${CONTAINER_NAME}" >/dev/null 2>&1 || true
+  docker rm -f "$${CONTAINER_NAME}" >/dev/null
+fi
+rm -f "$${GAME_ID_FILE}"
+
+mkdir -p "$${SAVE_DIR}" "$${FILES_DIR}"
+chown 1000:1000 "$${SAVE_DIR}" "$${FILES_DIR}"
+log "prepared $${SAVE_DIR} and $${FILES_DIR} with owner 1000:1000"
+
+log "listing gs://${bucket_name}/save/"
+if ! save_listing="$(gcloud storage ls "gs://${bucket_name}/save/" 2>&1)"; then
+  if [[ "$${save_listing}" != *"matched no objects"* ]]; then
+    log "ERROR: failed to list gs://${bucket_name}/save/: $${save_listing}"
+    exit 1
+  fi
+  save_listing=""
+fi
+
+has_save=0
+if [[ -n "$${save_listing}" ]]; then
+  has_save=1
+fi
+
+if [[ "$${has_save}" -eq 1 ]]; then
+  log "restoring save data from gs://${bucket_name}/save/"
+  if ! gcloud storage rsync -r "gs://${bucket_name}/save" "$${SAVE_DIR}"; then
+    log "ERROR: save restore failed; container and backup cron stay disabled"
+    exit 1
+  fi
+else
+  log "no objects under gs://${bucket_name}/save/; treating as first run"
+fi
+
+mkdir -p "$${MARKER_DIR}"
+touch "$${MARKER_FILE}"
+log "restore marker created: $${MARKER_FILE}"
+
+if gcloud storage rm "gs://${bucket_name}/GameID.txt" >/dev/null 2>&1; then
+  log "removed stale gs://${bucket_name}/GameID.txt"
+else
+  log "no stale GameID object to remove; continuing"
+fi
+
+docker_run_args=(
+  run -d
+  --name "$${CONTAINER_NAME}"
+  --restart unless-stopped
+  --stop-timeout "$${STOP_TIMEOUT_SECONDS}"
+  -e "WORLD_NAME=$${WORLD_NAME}"
+  -e "WORLD_INDEX=$${WORLD_INDEX}"
+  -e "MAX_PLAYERS=$${MAX_PLAYERS}"
+)
+if [[ -n "$${GAME_ID}" ]]; then
+  docker_run_args+=(-e "GAME_ID=$${GAME_ID}")
+fi
+docker_run_args+=(
+  -v "$${SAVE_DIR}:/home/steam/core-keeper-data"
+  -v "$${FILES_DIR}:/home/steam/core-keeper-dedicated"
+  "$${CONTAINER_IMAGE}"
+)
+
+log "starting container $${CONTAINER_NAME} from $${CONTAINER_IMAGE}"
+docker "$${docker_run_args[@]}"
+
+log "installing $${BACKUP_SCRIPT}"
+cat > "$${BACKUP_SCRIPT}" <<'CORE_KEEPER_BACKUP_EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+readonly BACKUP_BUCKET_URI="gs://${bucket_name}"
+readonly SAVE_DIR="${save_dir}"
+readonly GAME_ID_FILE="${files_dir}/GameID.txt"
+readonly MARKER_FILE="/run/core-keeper/restored"
+readonly LOCK_FILE="/var/lock/core-keeper-backup.lock"
+readonly LOG_FILE="/var/log/core-keeper-backup.log"
+
+log() {
+  printf '[%s] backup: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >>"$${LOG_FILE}"
+}
+
+if [[ ! -f "$${MARKER_FILE}" ]]; then
+  exit 0
+fi
+
+exec 9>"$${LOCK_FILE}"
+if ! flock -n 9; then
+  log "another backup is running; skipping this run"
+  exit 0
+fi
+
+if gcloud storage rsync -r "$${SAVE_DIR}" "$${BACKUP_BUCKET_URI}/save"; then
+  log "backup completed"
+else
+  status=$?
+  log "backup failed with exit code $${status}"
+  exit "$${status}"
+fi
+
+if [[ -s "$${GAME_ID_FILE}" ]]; then
+  gcloud storage cp "$${GAME_ID_FILE}" "$${BACKUP_BUCKET_URI}/GameID.txt" >/dev/null 2>&1 \
+    || log "GameID refresh failed"
+fi
+CORE_KEEPER_BACKUP_EOF
+chmod 0755 "$${BACKUP_SCRIPT}"
+
+log "installing /etc/cron.d/core-keeper-backup"
+cat > /etc/cron.d/core-keeper-backup <<CORE_KEEPER_CRON_EOF
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+*/${backup_interval_minutes} * * * * root $${BACKUP_SCRIPT} >> $${BACKUP_LOG_FILE} 2>&1
+CORE_KEEPER_CRON_EOF
+chmod 0644 /etc/cron.d/core-keeper-backup
+systemctl enable --now cron
+log "backup cron installed with */${backup_interval_minutes} minute interval"
+
+log "waiting up to $${GAME_ID_UPLOAD_TIMEOUT_SECONDS}s for $${GAME_ID_FILE}"
+deadline=$((SECONDS + GAME_ID_UPLOAD_TIMEOUT_SECONDS))
+while [[ ! -s "$${GAME_ID_FILE}" ]]; do
+  if (( SECONDS >= deadline )); then
+    log "WARNING: GameID.txt was not created in time; skipping upload"
+    exit 0
+  fi
+  sleep "$${GAME_ID_POLL_INTERVAL_SECONDS}"
+done
+
+if gcloud storage cp "$${GAME_ID_FILE}" "gs://${bucket_name}/GameID.txt"; then
+  log "uploaded GameID to gs://${bucket_name}/GameID.txt"
+else
+  log "WARNING: GameID upload failed"
+fi
