@@ -1,0 +1,21 @@
+project_id      = "my-gcp-project-id"
+billing_account = "000000-000000-000000"
+
+region = "asia-northeast3"
+zone   = "asia-northeast3-a"
+
+server_enabled = false
+machine_type   = "n2d-standard-2"
+
+bucket_name = null
+
+container_image = "escaping/core-keeper-dedicated:latest"
+world_name      = "Core Keeper Server"
+world_index     = 0
+max_players     = 5
+game_id         = ""
+
+backup_interval_minutes = 5
+budget_amount           = 10
+budget_currency_code    = "USD"
+enable_budget           = true
