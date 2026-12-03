@@ -128,6 +128,17 @@ variable "game_id" {
   }
 }
 
+variable "discord_webhook_secret_id" {
+  description = "Secret Manager secret ID holding the Discord webhook URL. Empty disables notifications."
+  type        = string
+  default     = "core-keeper-discord-webhook"
+
+  validation {
+    condition     = var.discord_webhook_secret_id == "" || can(regex("^[A-Za-z0-9_-]{1,255}$", var.discord_webhook_secret_id))
+    error_message = "discord_webhook_secret_id must be empty or 1-255 characters of letters, digits, hyphens and underscores."
+  }
+}
+
 variable "backup_interval_minutes" {
   description = "Interval in minutes between incremental save backups to GCS."
   type        = number

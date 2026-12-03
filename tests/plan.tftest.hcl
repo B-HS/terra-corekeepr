@@ -56,6 +56,42 @@ run "on" {
     condition     = strcontains(google_compute_instance.server[0].metadata["shutdown-script"], "docker stop -t \"$${STOP_TIMEOUT_SECONDS}\"")
     error_message = "shutdown script"
   }
+  assert {
+    condition     = google_compute_instance.server[0].boot_disk[0].initialize_params[0].image == "debian-cloud/debian-13"
+    error_message = "debian 13 image"
+  }
+  assert {
+    condition = (
+      length(google_secret_manager_secret_iam_member.server_discord_webhook_accessor) == 1 &&
+      google_secret_manager_secret_iam_member.server_discord_webhook_accessor[0].secret_id == "core-keeper-discord-webhook" &&
+      google_secret_manager_secret_iam_member.server_discord_webhook_accessor[0].role == "roles/secretmanager.secretAccessor"
+    )
+    error_message = "webhook secret iam"
+  }
+}
+
+run "notifications_disabled" {
+  command = plan
+  variables {
+    server_enabled            = true
+    discord_webhook_secret_id = ""
+  }
+  assert {
+    condition     = length(google_secret_manager_secret_iam_member.server_discord_webhook_accessor) == 0
+    error_message = "webhook secret iam must be skipped when disabled"
+  }
+  assert {
+    condition     = google_compute_instance.server[0].boot_disk[0].initialize_params[0].image == "debian-cloud/debian-13"
+    error_message = "debian 13 image"
+  }
+}
+
+run "bad_webhook_secret_id" {
+  command = plan
+  variables {
+    discord_webhook_secret_id = "bad secret id"
+  }
+  expect_failures = [var.discord_webhook_secret_id]
 }
 
 run "arm_rejected" {

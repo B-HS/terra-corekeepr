@@ -11,6 +11,7 @@ locals {
     "storage.googleapis.com",
     "iap.googleapis.com",
     "iam.googleapis.com",
+    "secretmanager.googleapis.com",
     "billingbudgets.googleapis.com",
     "cloudresourcemanager.googleapis.com",
     "serviceusage.googleapis.com",
@@ -65,6 +66,17 @@ resource "google_storage_bucket_iam_member" "server_object_admin" {
   bucket = google_storage_bucket.saves.name
   role   = "roles/storage.objectAdmin"
   member = "serviceAccount:${google_service_account.server.email}"
+}
+
+resource "google_secret_manager_secret_iam_member" "server_discord_webhook_accessor" {
+  count = var.discord_webhook_secret_id != "" ? 1 : 0
+
+  project   = var.project_id
+  secret_id = var.discord_webhook_secret_id
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${google_service_account.server.email}"
+
+  depends_on = [google_project_service.enabled]
 }
 
 resource "google_compute_firewall" "iap_ssh" {
@@ -124,7 +136,7 @@ resource "google_compute_instance" "server" {
 
   boot_disk {
     initialize_params {
-      image = "ubuntu-os-cloud/ubuntu-2404-lts-amd64"
+      image = "debian-cloud/debian-13"
       size  = var.boot_disk_size_gb
       type  = "pd-balanced"
     }
@@ -156,30 +168,35 @@ resource "google_compute_instance" "server" {
   }
 
   metadata_startup_script = templatefile("${path.module}/scripts/startup.sh.tftpl", {
-    bucket_name             = local.bucket_name
-    container_name          = local.container_name
-    container_image         = var.container_image
-    world_name              = var.world_name
-    world_index             = var.world_index
-    max_players             = var.max_players
-    game_id                 = var.game_id
-    backup_interval_minutes = var.backup_interval_minutes
-    save_dir                = local.save_dir
-    files_dir               = local.files_dir
-    stop_timeout_seconds    = local.stop_timeout_seconds
+    bucket_name               = local.bucket_name
+    container_name            = local.container_name
+    container_image           = var.container_image
+    world_name                = var.world_name
+    world_index               = var.world_index
+    max_players               = var.max_players
+    game_id                   = var.game_id
+    backup_interval_minutes   = var.backup_interval_minutes
+    save_dir                  = local.save_dir
+    files_dir                 = local.files_dir
+    stop_timeout_seconds      = local.stop_timeout_seconds
+    project_id                = var.project_id
+    discord_webhook_secret_id = var.discord_webhook_secret_id
+    max_run_duration_seconds  = var.max_run_duration_seconds
   })
 
   metadata = {
     "shutdown-script" = templatefile("${path.module}/scripts/shutdown.sh.tftpl", {
-      bucket_name          = local.bucket_name
-      container_name       = local.container_name
-      save_dir             = local.save_dir
-      stop_timeout_seconds = local.stop_timeout_seconds
+      bucket_name              = local.bucket_name
+      container_name           = local.container_name
+      save_dir                 = local.save_dir
+      stop_timeout_seconds     = local.stop_timeout_seconds
+      max_run_duration_seconds = var.max_run_duration_seconds
     })
   }
 
   depends_on = [
     google_project_service.enabled,
     google_storage_bucket_iam_member.server_object_admin,
+    google_secret_manager_secret_iam_member.server_discord_webhook_accessor,
   ]
 }

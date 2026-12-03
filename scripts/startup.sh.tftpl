@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
 set -euo pipefail
-export PATH="/snap/bin:$${PATH}"
 
 readonly CONTAINER_NAME="${container_name}"
 readonly CONTAINER_IMAGE="${container_image}"
@@ -11,14 +10,23 @@ readonly GAME_ID="${game_id}"
 readonly SAVE_DIR="${save_dir}"
 readonly FILES_DIR="${files_dir}"
 readonly STOP_TIMEOUT_SECONDS="${stop_timeout_seconds}"
+readonly PROJECT_ID="${project_id}"
+readonly DISCORD_WEBHOOK_SECRET_ID="${discord_webhook_secret_id}"
+readonly MAX_RUN_DURATION_SECONDS="${max_run_duration_seconds}"
 
-readonly MARKER_DIR="/run/core-keeper"
-readonly MARKER_FILE="$${MARKER_DIR}/restored"
+readonly RUN_DIR="/run/core-keeper"
+readonly MARKER_FILE="$${RUN_DIR}/restored"
+readonly WEBHOOK_CACHE_FILE="$${RUN_DIR}/discord-webhook"
+readonly GAME_ID_CACHE_FILE="$${RUN_DIR}/game-id-notified"
+readonly NOTIFY_SCRIPT="/usr/local/bin/core-keeper-notify.sh"
+readonly PLAYER_WATCH_SCRIPT="/usr/local/bin/core-keeper-player-watch.sh"
+readonly PLAYER_WATCH_UNIT="/etc/systemd/system/core-keeper-player-watch.service"
 readonly BACKUP_SCRIPT="/usr/local/bin/core-keeper-backup.sh"
 readonly BACKUP_LOG_FILE="/var/log/core-keeper-backup.log"
 readonly GAME_ID_FILE="$${FILES_DIR}/GameID.txt"
 readonly GAME_ID_UPLOAD_TIMEOUT_SECONDS=1800
 readonly GAME_ID_POLL_INTERVAL_SECONDS=10
+readonly METADATA_URL="http://metadata.google.internal/computeMetadata/v1"
 
 export DEBIAN_FRONTEND=noninteractive
 
@@ -26,17 +34,26 @@ log() {
   printf '[%s] startup: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"
 }
 
-install_docker() {
-  if dpkg -s docker.io >/dev/null 2>&1; then
-    log "docker.io is already installed"
-  else
-    log "installing docker.io"
+install_packages() {
+  local package
+  local missing=()
+
+  for package in docker.io cron jq curl; do
+    if ! dpkg -s "$${package}" >/dev/null 2>&1; then
+      missing+=("$${package}")
+    fi
+  done
+
+  if (( $${#missing[@]} > 0 )); then
+    log "installing $${missing[*]}"
     apt-get update
-    apt-get install -y docker.io
+    apt-get install -y "$${missing[@]}"
+  else
+    log "required packages are already installed"
   fi
+}
 
-  systemctl enable --now docker
-
+wait_for_docker() {
   local attempt=0
   while [[ "$${attempt}" -lt 30 ]]; do
     attempt=$((attempt + 1))
@@ -50,10 +67,252 @@ install_docker() {
   return 1
 }
 
+cache_discord_webhook() {
+  if [[ -z "$${DISCORD_WEBHOOK_SECRET_ID}" ]]; then
+    log "Discord notifications are disabled because discord_webhook_secret_id is empty"
+    return 0
+  fi
+
+  log "caching Discord webhook from Secret Manager secret $${DISCORD_WEBHOOK_SECRET_ID}"
+  local tmp_file="$${WEBHOOK_CACHE_FILE}.tmp"
+  if gcloud secrets versions access latest \
+    --secret="$${DISCORD_WEBHOOK_SECRET_ID}" \
+    --project="$${PROJECT_ID}" >"$${tmp_file}" 2>/dev/null; then
+    chmod 0600 "$${tmp_file}"
+    mv "$${tmp_file}" "$${WEBHOOK_CACHE_FILE}"
+  else
+    rm -f "$${tmp_file}"
+    log "WARNING: failed to read Discord webhook secret; notifications are disabled"
+  fi
+}
+
+install_notify_script() {
+  log "installing $${NOTIFY_SCRIPT}"
+  cat >"$${NOTIFY_SCRIPT}" <<'CORE_KEEPER_NOTIFY_EOF'
+#!/usr/bin/env bash
+set -uo pipefail
+
+readonly WEBHOOK_CACHE_FILE="/run/core-keeper/discord-webhook"
+
+title="$${1:-}"
+description="$${2:-}"
+color="$${3:-0}"
+shift 3 2>/dev/null || true
+
+if [[ -z "$${title}" || ! -s "$${WEBHOOK_CACHE_FILE}" ]]; then
+  exit 0
+fi
+
+fields='[]'
+while (( $# >= 2 )); do
+  if ! fields="$(jq -c --arg name "$1" --arg value "$2" '. + [{name: $name, value: $value, inline: false}]' <<<"$${fields}")"; then
+    exit 0
+  fi
+  shift 2
+done
+
+if [[ ! "$${color}" =~ ^[0-9]+$ ]]; then
+  color=0
+fi
+
+payload_file="$(mktemp)" || exit 0
+trap 'rm -f "$payload_file"' EXIT
+
+if ! jq -n \
+  --arg title "$${title}" \
+  --arg description "$${description}" \
+  --argjson color "$${color}" \
+  --argjson fields "$${fields}" \
+  '{embeds: [{title: $title, description: $description, color: $color, fields: $fields}]}' >"$${payload_file}"; then
+  exit 0
+fi
+
+webhook="$(cat "$${WEBHOOK_CACHE_FILE}")"
+if [[ -z "$${webhook}" ]]; then
+  exit 0
+fi
+
+curl -fsS --max-time 5 \
+  -H "Content-Type: application/json" \
+  --data-binary "@$${payload_file}" \
+  "$${webhook}" >/dev/null 2>&1 || true
+
+exit 0
+CORE_KEEPER_NOTIFY_EOF
+  chmod 0755 "$${NOTIFY_SCRIPT}"
+}
+
+install_backup_script() {
+  log "installing $${BACKUP_SCRIPT}"
+  cat >"$${BACKUP_SCRIPT}" <<'CORE_KEEPER_BACKUP_EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+readonly BACKUP_BUCKET_URI="gs://${bucket_name}"
+readonly SAVE_DIR="${save_dir}"
+readonly GAME_ID_FILE="${files_dir}/GameID.txt"
+readonly MARKER_FILE="/run/core-keeper/restored"
+readonly LOCK_FILE="/var/lock/core-keeper-backup.lock"
+readonly LOG_FILE="/var/log/core-keeper-backup.log"
+readonly GAME_ID_CACHE_FILE="/run/core-keeper/game-id-notified"
+readonly NOTIFY_SCRIPT="/usr/local/bin/core-keeper-notify.sh"
+
+log() {
+  printf '[%s] backup: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >>"$${LOG_FILE}"
+}
+
+if [[ ! -f "$${MARKER_FILE}" ]]; then
+  exit 0
+fi
+
+exec 9>"$${LOCK_FILE}"
+if ! flock -n 9; then
+  log "another backup is running; skipping this run"
+  exit 0
+fi
+
+if gcloud storage rsync -r "$${SAVE_DIR}" "$${BACKUP_BUCKET_URI}/save"; then
+  log "backup completed"
+else
+  status=$?
+  log "backup failed with exit code $${status}"
+  exit "$${status}"
+fi
+
+if [[ -s "$${GAME_ID_FILE}" ]]; then
+  current_game_id="$(cat "$${GAME_ID_FILE}")"
+  previous_game_id=""
+  if [[ -f "$${GAME_ID_CACHE_FILE}" ]]; then
+    previous_game_id="$(cat "$${GAME_ID_CACHE_FILE}")"
+  fi
+
+  if gcloud storage cp "$${GAME_ID_FILE}" "$${BACKUP_BUCKET_URI}/GameID.txt" >/dev/null 2>&1; then
+    if [[ -n "$${previous_game_id}" && "$${current_game_id}" != "$${previous_game_id}" ]]; then
+      "$${NOTIFY_SCRIPT}" "Game ID 변경" "서버가 새 Game ID 를 생성했습니다." 15105570 \
+        "이전 Game ID" "\`$previous_game_id\`" \
+        "새 Game ID" "\`$current_game_id\`" || true
+    fi
+    printf '%s\n' "$${current_game_id}" >"$${GAME_ID_CACHE_FILE}"
+  else
+    log "GameID refresh failed"
+  fi
+fi
+CORE_KEEPER_BACKUP_EOF
+  chmod 0755 "$${BACKUP_SCRIPT}"
+}
+
+install_player_watch() {
+  log "installing $${PLAYER_WATCH_SCRIPT} and core-keeper-player-watch.service"
+  cat >"$${PLAYER_WATCH_SCRIPT}" <<'CORE_KEEPER_PLAYER_WATCH_EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+readonly CONTAINER_NAME="core-keeper"
+readonly NOTIFY_SCRIPT="/usr/local/bin/core-keeper-notify.sh"
+readonly JOIN_COLOR=3066993
+readonly LEAVE_COLOR=15158332
+readonly JOIN_PATTERN='^\[userid:([0-9]+)\] player (.+) connected islocalplayer='
+readonly LEAVE_PATTERN='^Disconnected from userid:([0-9]+) with reason (.+)$'
+
+declare -A player_names=()
+player_count=0
+
+log() {
+  printf '[%s] player-watch: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"
+}
+
+started_at="$(docker inspect -f '{{.State.StartedAt}}' "$${CONTAINER_NAME}" 2>/dev/null)" || {
+  log "container $${CONTAINER_NAME} is not ready"
+  exit 1
+}
+
+log "watching $${CONTAINER_NAME} logs since $${started_at}"
+docker logs -f --since "$${started_at}" "$${CONTAINER_NAME}" 2>&1 | while IFS= read -r line; do
+  if [[ "$${line}" =~ $JOIN_PATTERN ]]; then
+    userid="$${BASH_REMATCH[1]}"
+    name="$${BASH_REMATCH[2]}"
+    if [[ -z "$${player_names[$userid]+x}" ]]; then
+      player_names["$${userid}"]="$${name}"
+      player_count=$((player_count + 1))
+      "$${NOTIFY_SCRIPT}" "플레이어 입장" "입장: $${name} (현재 $${player_count}명)" "$${JOIN_COLOR}" || true
+    fi
+  elif [[ "$${line}" =~ $LEAVE_PATTERN ]]; then
+    userid="$${BASH_REMATCH[1]}"
+    if [[ -n "$${player_names[$userid]+x}" ]]; then
+      name="$${player_names[$userid]}"
+      unset "player_names[$${userid}]"
+      player_count=$((player_count - 1))
+      "$${NOTIFY_SCRIPT}" "플레이어 퇴장" "퇴장: $${name} (현재 $${player_count}명)" "$${LEAVE_COLOR}" || true
+    fi
+  fi
+done
+
+log "log stream ended; waiting for systemd restart"
+exit 1
+CORE_KEEPER_PLAYER_WATCH_EOF
+  chmod 0755 "$${PLAYER_WATCH_SCRIPT}"
+
+  cat >"$${PLAYER_WATCH_UNIT}" <<'CORE_KEEPER_PLAYER_WATCH_UNIT_EOF'
+[Unit]
+Description=Core Keeper player join and leave notifications
+After=docker.service
+Wants=docker.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/core-keeper-player-watch.sh
+Restart=always
+RestartSec=5
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+[Install]
+WantedBy=multi-user.target
+CORE_KEEPER_PLAYER_WATCH_UNIT_EOF
+  chmod 0644 "$${PLAYER_WATCH_UNIT}"
+
+  systemctl daemon-reload
+  systemctl enable --now core-keeper-player-watch.service
+}
+
+notify_server_ready() {
+  local game_id_value external_ip boot_epoch start_time stop_time
+
+  game_id_value="$(cat "$${GAME_ID_FILE}")"
+  if [[ -z "$${game_id_value}" ]]; then
+    log "GameID is empty; skipping ready notification"
+    return 0
+  fi
+
+  external_ip="$(curl -fsS --max-time 2 -H 'Metadata-Flavor: Google' \
+    "$${METADATA_URL}/instance/network-interfaces/0/access-configs/0/external-ip" 2>/dev/null || true)"
+  if [[ -z "$${external_ip}" ]]; then
+    external_ip="확인 불가"
+  fi
+
+  boot_epoch="$(awk '/^btime /{print $2}' /proc/stat 2>/dev/null || true)"
+  if [[ -z "$${boot_epoch}" ]]; then
+    boot_epoch="$(date +%s)"
+  fi
+
+  start_time="$(TZ=Asia/Seoul date -d "@$${boot_epoch}" '+%Y-%m-%d %H:%M:%S KST')"
+  stop_time="$(TZ=Asia/Seoul date -d "@$((boot_epoch + MAX_RUN_DURATION_SECONDS))" '+%Y-%m-%d %H:%M:%S KST')"
+
+  "$${NOTIFY_SCRIPT}" "Core Keeper 서버 준비 완료" "서버가 시작되었습니다." 3066993 \
+    "Game ID" "\`\`\`$${game_id_value}\`\`\`" \
+    "외부 IP" "$${external_ip}" \
+    "시작 시각" "$${start_time}" \
+    "자동 종료 예정" "$${stop_time}" \
+    "최대 인원" "$${MAX_PLAYERS}" || true
+
+  printf '%s\n' "$${game_id_value}" >"$${GAME_ID_CACHE_FILE}"
+}
+
 log "bootstrapping ${container_name} on gs://${bucket_name}"
 rm -f "$${MARKER_FILE}"
 
-install_docker
+install_packages
+systemctl enable --now docker
+wait_for_docker
 log "docker is ready"
 
 if docker container inspect "$${CONTAINER_NAME}" >/dev/null 2>&1; then
@@ -91,9 +350,11 @@ else
   log "no objects under gs://${bucket_name}/save/; treating as first run"
 fi
 
-mkdir -p "$${MARKER_DIR}"
+mkdir -p "$${RUN_DIR}"
 touch "$${MARKER_FILE}"
 log "restore marker created: $${MARKER_FILE}"
+
+cache_discord_webhook
 
 if gcloud storage rm "gs://${bucket_name}/GameID.txt" >/dev/null 2>&1; then
   log "removed stale gs://${bucket_name}/GameID.txt"
@@ -122,57 +383,20 @@ docker_run_args+=(
 log "starting container $${CONTAINER_NAME} from $${CONTAINER_IMAGE}"
 docker "$${docker_run_args[@]}"
 
-log "installing $${BACKUP_SCRIPT}"
-cat > "$${BACKUP_SCRIPT}" <<'CORE_KEEPER_BACKUP_EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-export PATH="/snap/bin:$${PATH}"
-
-readonly BACKUP_BUCKET_URI="gs://${bucket_name}"
-readonly SAVE_DIR="${save_dir}"
-readonly GAME_ID_FILE="${files_dir}/GameID.txt"
-readonly MARKER_FILE="/run/core-keeper/restored"
-readonly LOCK_FILE="/var/lock/core-keeper-backup.lock"
-readonly LOG_FILE="/var/log/core-keeper-backup.log"
-
-log() {
-  printf '[%s] backup: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >>"$${LOG_FILE}"
-}
-
-if [[ ! -f "$${MARKER_FILE}" ]]; then
-  exit 0
-fi
-
-exec 9>"$${LOCK_FILE}"
-if ! flock -n 9; then
-  log "another backup is running; skipping this run"
-  exit 0
-fi
-
-if gcloud storage rsync -r "$${SAVE_DIR}" "$${BACKUP_BUCKET_URI}/save"; then
-  log "backup completed"
-else
-  status=$?
-  log "backup failed with exit code $${status}"
-  exit "$${status}"
-fi
-
-if [[ -s "$${GAME_ID_FILE}" ]]; then
-  gcloud storage cp "$${GAME_ID_FILE}" "$${BACKUP_BUCKET_URI}/GameID.txt" >/dev/null 2>&1 \
-    || log "GameID refresh failed"
-fi
-CORE_KEEPER_BACKUP_EOF
-chmod 0755 "$${BACKUP_SCRIPT}"
+install_notify_script
+install_backup_script
 
 log "installing /etc/cron.d/core-keeper-backup"
 cat > /etc/cron.d/core-keeper-backup <<CORE_KEEPER_CRON_EOF
 SHELL=/bin/bash
-PATH=/snap/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 */${backup_interval_minutes} * * * * root $${BACKUP_SCRIPT} >> $${BACKUP_LOG_FILE} 2>&1
 CORE_KEEPER_CRON_EOF
 chmod 0644 /etc/cron.d/core-keeper-backup
 systemctl enable --now cron
 log "backup cron installed with */${backup_interval_minutes} minute interval"
+
+install_player_watch
 
 log "waiting up to $${GAME_ID_UPLOAD_TIMEOUT_SECONDS}s for $${GAME_ID_FILE}"
 deadline=$((SECONDS + GAME_ID_UPLOAD_TIMEOUT_SECONDS))
@@ -189,3 +413,5 @@ if gcloud storage cp "$${GAME_ID_FILE}" "gs://${bucket_name}/GameID.txt"; then
 else
   log "WARNING: GameID upload failed"
 fi
+
+notify_server_ready

@@ -70,7 +70,7 @@ VM이 살아 있는 동안 `plan`, `up`, `down` 을 다시 실행할 때도 같�
 ## 라이프사이클
 
 1. `make up` → Spot VM 생성 → startup script 실행
-   1. `docker.io` 설치(이미 있으면 생략), docker 서비스 활성화
+   1. `docker.io`·`cron`·`jq`·`curl` 설치(이미 있으면 생략), docker 서비스 활성화. OS 는 Debian 13 이며 gcloud CLI 는 이미지에 기본 포함된다.
    2. `/data/core-keeper`(세이브)와 `/data/core-keeper-files`(서버 파일) 생성 후 `1000:1000` 소유권 부여
    3. 같은 이름의 기존 컨테이너(재부팅 시 자동 재기동된 것)를 먼저 정지·제거하고 로컬 `GameID.txt` 를 지운다. 이어서 `gs://<bucket>/save/` 에 객체가 있으면 `gcloud storage rsync -r` 로 복원. 복원에 실패하면 컨테이너와 백업 크론을 시작하지 않고 종료한다.
    4. 복원 성공 또는 첫 실행일 때만 마커 `/run/core-keeper/restored` 를 만든다. `/run` 은 tmpfs 라 재부팅하면 사라지므로, 이전 부팅의 마커로 부분 복원된 세이브가 업로드되지 않는다.
@@ -78,13 +78,40 @@ VM이 살아 있는 동안 `plan`, `up`, `down` 을 다시 실행할 때도 같�
    6. `docker run` 으로 `escaping/core-keeper-dedicated` 를 시작한다. `SERVER_PORT` 는 넣지 않으므로 SDR 모드이며 인바운드 게임 포트가 필요 없다.
    7. `/usr/local/bin/core-keeper-backup.sh` 설치: 마커가 없으면 아무것도 하지 않고, `flock` 으로 중복 실행을 막은 뒤 `gcloud storage rsync -r /data/core-keeper gs://<bucket>/save` 를 수행한다. 삭제 플래그는 쓰지 않는다. 같은 주기로 `GameID.txt` 도 다시 올려 컨테이너 재시작으로 ID가 바뀌어도 `make id` 가 최신 값을 보여 준다.
    8. `/etc/cron.d/core-keeper-backup` 에 `backup_interval_minutes` 주기(기본 5분) root 크론 등록. 로그는 `/var/log/core-keeper-backup.log` 에 남는다.
-   9. `GameID.txt` 가 생성될 때까지 최대 30분 기다린 뒤 `gs://<bucket>/GameID.txt` 로 업로드한다. 시간이 지나면 경고만 남기고 넘어간다.
+   9. Discord webhook 을 Secret Manager 에서 한 번 읽어 `/run/core-keeper/discord-webhook`(0600, tmpfs)에 둔다. 플레이어 입퇴장 감시 서비스 `core-keeper-player-watch` 를 시작한다.
+   10. `GameID.txt` 가 생성될 때까지 최대 30분 기다린 뒤 `gs://<bucket>/GameID.txt` 로 업로드하고 Discord 에 준비 알림을 보낸다. 시간이 지나면 경고만 남기고 넘어간다.
 2. 운영 중: 크론이 세이브 디렉터리를 주기적으로 GCS에 증분 동기화한다. GCS 버킷은 오브젝트 버저닝과 30일 수명주기 규칙으로 이전 버전을 보관한다.
 3. `make down` 또는 Spot 선점/`max_run_duration` 만료 → shutdown script 실행
    - 마커가 없으면 업로드하지 않고 종료한다. 복원 전 빈 세이브로 원격 데이터를 덮어쓰지 않기 위해서다.
    - `flock -w 5` 로 진행 중인 크론 백업과 직렬화한다. 5초 안에 잠금을 얻지 못해도 계속 진행한다.
    - `docker stop -t 15` 로 컨테이너를 정상 종료한다. 그래도 컨테이너가 실행 중이면 잘린 세이브를 올리지 않도록 업로드를 건너뛴다. 정지됐으면 `gcloud storage rsync -r /data/core-keeper gs://<bucket>/save` 로 최종 업로드한다.
+   - 업로드 결과와 종료 사유를 Discord 로 1회 알린다(`make down` 과 VM 삭제로 두 번 실행돼도 알림은 한 번).
    - 여러 번 실행해도 안전하도록 작성했다.
+
+## Discord 알림
+
+webhook URL 은 Secret Manager 시크릿 `core-keeper-discord-webhook` 에 둔다. Git·Terraform state·VM 메타데이터에는 남지 않고, VM 서비스 계정은 이 시크릿 하나만 읽을 수 있다.
+
+등록(최초 1회, URL 은 화면과 셸 기록에 남지 않음):
+
+```zsh
+gcloud services enable secretmanager.googleapis.com --project <project_id> && read -rs "URL?Discord webhook URL: " && echo && printf %s "$URL" | gcloud secrets create core-keeper-discord-webhook --project <project_id> --replication-policy=automatic --data-file=- ; unset URL
+```
+
+교체: 위 명령의 `gcloud secrets create ... --replication-policy=automatic` 부분을 `gcloud secrets versions add core-keeper-discord-webhook --project <project_id>` 로 바꾼다. 다음 `make up` 부터 적용된다. 알림을 끄려면 `discord_webhook_secret_id = ""` 로 둔다.
+
+| 알림 | 시점 | 내용 |
+| --- | --- | --- |
+| 서버 준비 완료 | GameID 업로드 직후 | Game ID, 외부 IP, 시작 시각, 자동 종료 예정(KST), 최대 인원 |
+| Game ID 변경 | 크론이 바뀐 GameID 를 발견 | 이전·새 Game ID |
+| 플레이어 입장·퇴장 | 컨테이너 로그 | 이름, 현재 인원 |
+| 서버 종료 | shutdown script | 사유(수동 종료 / Spot 선점 / 12시간 만료), 가동 시간, 세이브 업로드 결과 |
+
+플레이어 로그 형식(실측): 입장 `[userid:N] player NAME connected islocalplayer=False`, 퇴장 `Disconnected from userid:N with reason App_Min`.
+
+## OS 이미지 선택
+
+`debian-cloud/debian-13` 을 쓴다. 2026-12-03 기준 압축 이미지 크기는 Ubuntu 24.04 66.8GB, Ubuntu Minimal 24.04 56.1GB, Debian 13 36.6GB, COS 33.3GB 다. Debian 13 은 gcloud CLI 가 apt 패키지로 기본 포함돼 snap 경로 문제가 없고 GCP 지원은 2030-06 까지다. COS 는 더 가볍지만 gcloud CLI 와 cron 이 없어 백업을 다시 구현해야 하므로 제외했다.
 
 ## Spot 종료 예산 정정
 

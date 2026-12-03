@@ -236,7 +236,9 @@ provider 문서의 경고(원문 요지):
 
 ---
 
-## 5. Ubuntu 24.04 이미지와 GCE shutdown script
+## 5. 부트 이미지와 GCE shutdown script
+
+> 2026-12-03 실배포 후 `debian-cloud/debian-13` 으로 전환. Ubuntu 24.04 는 gcloud 가 snap(`/snap/bin`)이라 cron PATH 에서 `gcloud: command not found`(exit 127)가 났다. 압축 이미지 크기(`gcloud compute images describe-from-family`, archiveSizeBytes): Ubuntu 24.04 66.8GB, Ubuntu Minimal 56.1GB, Debian 13 36.6GB, COS 33.3GB. os-details 표: Debian 13 gcloud CLI 설치됨 Yes, EOS 2030-06-30. COS 는 gcloud CLI 설치됨 No. 아래 5.1 은 최초 조사 기록이다.
 
 ### 5.1 이미지 패밀리
 
@@ -302,7 +304,7 @@ provider 문서의 경고(원문 요지):
 | 예산 | `billing_account` + `amount.specified_amount` + `budget_filter.projects=["projects/<number>"]` + threshold 0.5/0.9/1.0 | §3.1 |
 | 로컬 ADC | `user_project_override = true`, `billing_project = var.project_id` | §3.3 |
 | API | `compute`, `storage`, `iap`, `billingbudgets`를 `disable_on_destroy=false`로 활성화 | §4 |
-| 이미지 패밀리 | `ubuntu-os-cloud/ubuntu-2404-lts-amd64` | §5.1 |
+| 이미지 패밀리 | `debian-cloud/debian-13` (Ubuntu 에서 전환) | §5 |
 
 주의사항:
 
