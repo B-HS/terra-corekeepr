@@ -39,3 +39,5 @@ workflow: A (다중 에이전트), subagent 모델: `ollama-cloud/deepseek-v4.1-
 - F9 의 all_updates_rule 은 provider 가 채널/PubSub 를 요구해 되돌림
 - 재검증: fmt/validate ok, `terraform test` 7 passed, shellcheck 0
 - 기록: docs/history/2026-12-03-core-keeper-gcp-terraform.md, docs/quality-assurance/core-keeper-gcp-verification.md
+
+- Git: remote `origin` = https://github.com/B-HS/terra-corekeepr.git, `main` push 완료(26ee55e)
