@@ -60,3 +60,9 @@ workflow: A, subagent `ollama-cloud/deepseek-v4.1-flash:1017#max`, 조율 opus. 
 - [x] 버그: 종료 후 입퇴장 알림 재전송 → docs/bug/2026-12-03-player-watch-replay.md
 - [x] 자동 종료 12시간 → 8시간(max_run_duration 28800, 실 VM 확인), start.sh/stop.sh 추가 — 892e70f
 - [ ] review-pen 독립 리뷰(미실시)
+
+## 다음 작업 (2026-12-04 예정)
+
+- [ ] 사용자가 운영하던 기존 Core Keeper 서버 파일(월드 세이브)을 `gs://core-keeper-3714ef-core-keeper-saves/save/` 에 업로드하고 `./start.sh` 로 복원 확인
+  - 업로드 전 현재 세이브 백업(버저닝 확인), 월드 인덱스(`worlds/<N>.world.gzip`)와 `world_index` 일치 확인
+- 후보: state GCS backend, 8시간 자동 종료 실측, 이미지 태그 고정, 종료 10분 전 알림, review-pen 리뷰
