@@ -214,6 +214,9 @@ readonly LEAVE_COLOR=15158332
 readonly JOIN_PATTERN='^\[userid:([0-9]+)\] player (.+) connected islocalplayer='
 readonly LEAVE_PATTERN='^Disconnected from userid:([0-9]+) with reason (.+)$'
 
+readonly SESSION_FILE="/run/core-keeper/player-watch.session"
+readonly PLAYERS_FILE="/run/core-keeper/player-watch.players"
+
 declare -A player_names=()
 player_count=0
 
@@ -221,19 +224,47 @@ log() {
   printf '[%s] player-watch: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"
 }
 
-started_at="$(docker inspect -f '{{.State.StartedAt}}' "$${CONTAINER_NAME}" 2>/dev/null)" || {
-  log "container $${CONTAINER_NAME} is not ready"
-  exit 1
+save_players() {
+  local id
+  : >"$${PLAYERS_FILE}.tmp"
+  for id in "$${!player_names[@]}"; do
+    printf '%s\t%s\n' "$${id}" "$${player_names[$id]}" >>"$${PLAYERS_FILE}.tmp"
+  done
+  mv "$${PLAYERS_FILE}.tmp" "$${PLAYERS_FILE}"
 }
 
-log "watching $${CONTAINER_NAME} logs since $${started_at}"
-docker logs -f --since "$${started_at}" "$${CONTAINER_NAME}" 2>&1 | while IFS= read -r line; do
+state="$(docker inspect -f '{{.State.Running}} {{.State.StartedAt}}' "$${CONTAINER_NAME}" 2>/dev/null || true)"
+if [[ "$${state%% *}" != "true" ]]; then
+  log "container $${CONTAINER_NAME} is not running; waiting"
+  sleep 5
+  exit 0
+fi
+started_at="$${state#* }"
+
+mkdir -p /run/core-keeper
+since="$${started_at}"
+if [[ -f "$${SESSION_FILE}" && "$(cat "$${SESSION_FILE}")" == "$${started_at}" ]]; then
+  since="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
+  if [[ -f "$${PLAYERS_FILE}" ]]; then
+    while IFS=$'\t' read -r id name; do
+      [[ -n "$${id}" ]] && player_names["$${id}"]="$${name}"
+    done <"$${PLAYERS_FILE}"
+  fi
+  player_count=$${#player_names[@]}
+else
+  printf '%s\n' "$${started_at}" >"$${SESSION_FILE}"
+  save_players
+fi
+
+log "watching $${CONTAINER_NAME} logs since $${since} with $${player_count} known players"
+docker logs -f --since "$${since}" "$${CONTAINER_NAME}" 2>&1 | while IFS= read -r line; do
   if [[ "$${line}" =~ $JOIN_PATTERN ]]; then
     userid="$${BASH_REMATCH[1]}"
     name="$${BASH_REMATCH[2]}"
     if [[ -z "$${player_names[$userid]+x}" ]]; then
       player_names["$${userid}"]="$${name}"
       player_count=$((player_count + 1))
+      save_players
       "$${NOTIFY_SCRIPT}" "플레이어 입장" "입장: $${name} (현재 $${player_count}명)" "$${JOIN_COLOR}" || true
     fi
   elif [[ "$${line}" =~ $LEAVE_PATTERN ]]; then
@@ -242,6 +273,7 @@ docker logs -f --since "$${started_at}" "$${CONTAINER_NAME}" 2>&1 | while IFS= r
       name="$${player_names[$userid]}"
       unset "player_names[$${userid}]"
       player_count=$((player_count - 1))
+      save_players
       "$${NOTIFY_SCRIPT}" "플레이어 퇴장" "퇴장: $${name} (현재 $${player_count}명)" "$${LEAVE_COLOR}" || true
     fi
   fi

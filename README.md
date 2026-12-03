@@ -41,6 +41,16 @@ Core Keeper 전용 서버를 GCP Spot VM에서 필요할 때만 켜고 끄는 Te
 
 ## 사용법
 
+가장 간단한 방법은 두 스크립트다.
+
+```bash
+./start.sh   # VM 생성·세이브 복원·서버 시작. 준비되면 Discord 로 Game ID 알림. 시작 8시간 뒤 자동 종료
+./stop.sh    # 안전 종료·세이브 업로드·Discord 종료 알림 후 VM 삭제
+```
+
+존·머신 타입 우회는 make 변수로 넘긴다: `./start.sh ZONE=asia-northeast3-b`. 자동 종료 시간은 `terraform.tfvars` 의 `max_run_duration_seconds`(기본 28800 = 8시간)로 바꾼다.
+
+
 | 명령 | 동작 |
 | --- | --- |
 | `make` 또는 `make help` | 사용 가능한 타깃을 출력한다. |
@@ -105,7 +115,7 @@ gcloud services enable secretmanager.googleapis.com --project <project_id> && re
 | 서버 준비 완료 | GameID 업로드 직후 | Game ID, 외부 IP, 시작 시각, 자동 종료 예정(KST), 최대 인원 |
 | Game ID 변경 | 크론이 바뀐 GameID 를 발견 | 이전·새 Game ID |
 | 플레이어 입장·퇴장 | 컨테이너 로그 | 이름, 현재 인원 |
-| 서버 종료 | shutdown script | 사유(수동 종료 / Spot 선점 / 12시간 만료), 가동 시간, 세이브 업로드 결과 |
+| 서버 종료 | shutdown script | 사유(수동 종료 / Spot 선점 / 자동 종료(8시간 만료)), 가동 시간, 세이브 업로드 결과 |
 
 플레이어 로그 형식(실측): 입장 `[userid:N] player NAME connected islocalplayer=False`, 퇴장 `Disconnected from userid:N with reason App_Min`.
 
@@ -130,7 +140,7 @@ scheduling {
   on_host_maintenance         = "TERMINATE"
   instance_termination_action = "DELETE"
   max_run_duration {
-    seconds = 43200
+    seconds = 28800
   }
 }
 ```

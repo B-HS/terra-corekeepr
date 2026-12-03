@@ -62,7 +62,7 @@ variable "boot_disk_size_gb" {
 variable "max_run_duration_seconds" {
   description = "Maximum VM run time in seconds before Compute Engine deletes it."
   type        = number
-  default     = 43200
+  default     = 28800
 
   validation {
     condition     = var.max_run_duration_seconds >= 30 && var.max_run_duration_seconds <= 10368000

@@ -46,7 +46,7 @@ run "on" {
     condition = (
       google_compute_instance.server[0].scheduling[0].provisioning_model == "SPOT" &&
       google_compute_instance.server[0].scheduling[0].instance_termination_action == "DELETE" &&
-      google_compute_instance.server[0].scheduling[0].max_run_duration[0].seconds == 43200 &&
+      google_compute_instance.server[0].scheduling[0].max_run_duration[0].seconds == 28800 &&
       google_compute_instance.server[0].boot_disk[0].auto_delete &&
       google_compute_instance.server[0].machine_type == "n2d-standard-2"
     )

@@ -39,7 +39,7 @@ notify_shutdown() {
   if [[ "$${preempted}" == "TRUE" ]]; then
     reason="Spot 선점"
   elif (( uptime_seconds >= MAX_RUN_DURATION_SECONDS - 120 )); then
-    reason="12시간 만료"
+    reason="자동 종료 ($((MAX_RUN_DURATION_SECONDS / 3600))시간 만료)"
   else
     reason="수동 종료"
   fi
