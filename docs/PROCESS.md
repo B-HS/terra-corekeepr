@@ -71,3 +71,11 @@ workflow: A, subagent `ollama-cloud/deepseek-v4.1-flash:1017#max`, 조율 opus. 
 
 - [x] gcloud 사용자·ADC 토큰 유효, 프로젝트 ACTIVE·결제 연결, 필요 API 활성, 버킷(버저닝)·웹훅 시크릿(서버 SA accessor) 정상, `terraform validate` ok, `plan` 은 VM 1개 생성만, n2d CPU 쿼터 0/16
 - [ ] 확인 필요: default 네트워크의 `default-allow-ssh`(0.0.0.0/0 tcp:22)·`default-allow-rdp` 가 외부 IP 를 가진 VM 에도 적용됨 — README 의 "SSH 는 IAP 대역만" 과 다름
+
+## 기존 월드(4번) 이관 (2026-12-05)
+
+- [x] 원본 `~/Downloads/worlds/4.world.gzip`(+`.pugbackup`), 헤더가 서버 생성 세이브와 동일 형식 확인
+- [x] 기존 `save/` 를 `gs://core-keeper-3714ef-core-keeper-saves/archive/2026-12-05-before-world4/save/` 로 복사(11개 일치)
+- [x] `save/worlds/4.world.gzip` 업로드, MD5 9b1dca7b… 원본 일치. 테스트 월드 `0.world.gzip` 은 남김(로드 안 됨)
+- [x] `terraform.tfvars` `world_index = 4` (Git 제외 파일)
+- [ ] `./start.sh` 후 4번 월드 로드 확인
