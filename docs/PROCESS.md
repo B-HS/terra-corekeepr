@@ -79,3 +79,4 @@ workflow: A, subagent `ollama-cloud/deepseek-v4.1-flash:1017#max`, 조율 opus. 
 - [x] `save/worlds/4.world.gzip` 업로드, MD5 9b1dca7b… 원본 일치. 테스트 월드 `0.world.gzip` 은 남김(로드 안 됨)
 - [x] `terraform.tfvars` `world_index = 4` (Git 제외 파일)
 - [ ] `./start.sh` 후 4번 월드 로드 확인
+- [x] 리전 검토(2026-12-05): 도쿄·오사카 Spot 단가 비교 후 사용자 결정으로 서울(asia-northeast3) 유지
