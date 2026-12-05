@@ -66,3 +66,8 @@ workflow: A, subagent `ollama-cloud/deepseek-v4.1-flash:1017#max`, 조율 opus. 
 - [ ] 사용자가 운영하던 기존 Core Keeper 서버 파일(월드 세이브)을 `gs://core-keeper-3714ef-core-keeper-saves/save/` 에 업로드하고 `./start.sh` 로 복원 확인
   - 업로드 전 현재 세이브 백업(버저닝 확인), 월드 인덱스(`worlds/<N>.world.gzip`)와 `world_index` 일치 확인
 - 후보: state GCS backend, 8시간 자동 종료 실측, 이미지 태그 고정, 종료 10분 전 알림, review-pen 리뷰
+
+## 기동 전 점검 (2026-12-05)
+
+- [x] gcloud 사용자·ADC 토큰 유효, 프로젝트 ACTIVE·결제 연결, 필요 API 활성, 버킷(버저닝)·웹훅 시크릿(서버 SA accessor) 정상, `terraform validate` ok, `plan` 은 VM 1개 생성만, n2d CPU 쿼터 0/16
+- [ ] 확인 필요: default 네트워크의 `default-allow-ssh`(0.0.0.0/0 tcp:22)·`default-allow-rdp` 가 외부 IP 를 가진 VM 에도 적용됨 — README 의 "SSH 는 IAP 대역만" 과 다름
